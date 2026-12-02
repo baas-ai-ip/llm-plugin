@@ -66,13 +66,21 @@ Por HTTP directo (sin Claude Code), con las claves deterministas del contrato §
         documento de conocimiento (17.10: lo mismo con `knowledge.file_read`, en forma corta y completa de la ruta, con
         un `.md`, un `.sql` y un nombre con tildes). Cada paso crea y elimina su organización (`cat-<ejecución>-…`). No
         mira dentro de los contenedores.
+  18.   (pasos alm.1–alm.5) Almacén del MCP en S3 con cifrado por organización (Fase 2, #67 y #69, grupo «almacen»,
+        `dev/e2e_almacen.py`): escribir, leer, buscar, subir por trozos y leer por rangos contra el MCP sobre S3
+        (alm.1); ningún objeto del bucket, con sus versiones, lleva en claro el texto ni las rutas de alm.1, y todos
+        tienen la forma cifrada del contrato (alm.2, con un control positivo en memoria y en el bucket); migrar una
+        organización sembrada en el Volume con `baas-mcp migrate` (mismo `sha256`, `--verify` vacío, servida desde S3
+        sin reiniciar; alm.3); `STORAGE_FULL` en un MCP aparte con poco disco local, con el mensaje en el plugin
+        (alm.4); sin la clave maestra el MCP no arranca ni crea objetos y con ella vuelve con lo escrito (alm.5). El
+        bucket se lee por el puerto publicado de SeaweedFS (`--s3-url`); alm.3–alm.5 miran dentro de los contenedores.
 
 Uso (pila de `deploy` con el proveedor falso: `scripts/dev-up.sh --fake-upstream`):
 
     uv run python dev/e2e_h4.py --app-url http://app.localhost:8080 --fake-url http://127.0.0.1:18090
 
 Los pasos 9.1b y 9.8 (vault, Redis y cuarentena), el grupo 10, los pasos 12.4, 12.5, 12.7, 12.8 y 12.9, los grupos
-13 y 14 y los pasos 15.4 y 15.5 miran dentro de los contenedores (o los paran, o envían desde uno) con
+13 y 14 y los pasos 15.4, 15.5 y alm.3–alm.5 miran dentro de los contenedores (o los paran, o envían desde uno) con
 `podman`/`docker` (`--inspect none` los omite). Sale con 0 si todo pasa, 1 si algún paso falla y 2 si los argumentos
 no valen. No se distribuye con el plugin.
 `dev/fake_h4_stack.py` simula la pila (sin el grupo 12, ni el 15, ni el disco y el CSV de 16.2 y 16.3) para probarlo
@@ -97,7 +105,10 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
@@ -108,6 +119,7 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import e2e_acl
+import e2e_almacen
 import e2e_catalogo
 import e2e_consumo
 import e2e_h3 as h3
@@ -133,6 +145,7 @@ GROUPS = (
     "ner",
     "consumo",
     "catalogo",
+    "almacen",
 )
 META_ORG = "baas-ai-ip"
 FORBIDDEN_TURN_KEYS = ("request_sent", "response_received", "request_original", "response_returned")
@@ -723,6 +736,22 @@ class Inspector(Protocol):
     def ner_control(self, action: str) -> None: ...
     def ner_health(self) -> str: ...
     def service_health(self, service: str) -> str: ...
+    # Fase 2, #67 y #69 (grupo «almacen»)
+    def mcp_env(self) -> dict[str, str]: ...
+    def mcp_seed_volume(self, slug: str, source: str) -> None: ...
+    def mcp_volume_remove(self, slug: str) -> None: ...
+    def mcp_volume_sha256(self, slug: str) -> dict[str, str]: ...
+    def mcp_migrated_dirs(self) -> list[str]: ...
+    def mcp_migrate(self, option: str, slug: str) -> tuple[int, str, str]: ...
+    def mcp_healthz(self) -> tuple[int, str]: ...
+    def mcp_key_check(self) -> None: ...
+    def mcp_key_present(self) -> bool: ...
+    def mcp_key_set(self, value: str | None) -> None: ...
+    def mcp_key_restore(self) -> None: ...
+    def capacity_mcp_start(self, nonce: str, capacity: int, timeout: float) -> str: ...
+    def mcp_local_index(self, tenant: str) -> list[tuple[str, int]]: ...
+    def capacity_mcp_uploads(self) -> list[str]: ...
+    def capacity_mcp_stop(self) -> None: ...
 
 
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
@@ -794,6 +823,51 @@ print(json.dumps({"elapsed": time.monotonic() - start, "replies": replies}))
 """
 
 
+# Fase 2, #67 y #69 (grupo «almacen»): lo único que el inspector hace con el MCP, su Volume y su clave maestra
+MCP_SERVICE = "mcp-server"
+KEYS_INIT = "keys-init"  # copia las claves de desarrollo del host (BAAS_DEV_KEYS_DIR) a sus volúmenes
+MCP_KEY_DIR = "/run/secrets"  # donde el MCP monta el volumen de su clave (compose.dev.yml)
+KEYS_INIT_DIR = "/mcp"  # donde lo monta keys-init
+MCP_KEY_FILE = "mcp-master.key"
+DEV_DATA_DIR = "/opt/baas/dev-data"  # BAAS_SEED_DIR del MCP de desarrollo: `mcp-server/dev-data` (solo lectura)
+SEED_SOURCES = ("demo", "otra")
+MIGRATE_OPTIONS = ("--org", "--verify", "--cleanup")
+MIGRATE_TIMEOUT = 600.0
+MCP_PORT = 8100
+_MASTER_KEY_B64 = re.compile(r"^[A-Za-z0-9+/]{43}=$")  # 32 bytes en base64 (contrato §3)
+_NONCE = re.compile(r"^[a-z]{1,20}$")
+_PROJECT = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}$")
+_OWNER = re.compile(r"^[0-9]{1,10}:[0-9]{1,10}$")
+_TENANT = re.compile(r"^[0-9a-f]{32}$")
+_LOCAL_DIR = re.compile(r"^/[A-Za-z0-9._/-]{1,200}$")
+# GET /healthz del MCP desde dentro de su contenedor: el estado (0 si no escucha) y el cuerpo, en JSON
+_HEALTHZ_SCRIPT = """import json, os, urllib.error, urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+url = "http://127.0.0.1:%s/healthz" % os.environ.get("BAAS_PORT", "8100")
+try:
+    with opener.open(url, timeout=5) as res:
+        status, body = res.status, res.read(2048)
+except urllib.error.HTTPError as exc:
+    status, body = exc.code, exc.read(2048)
+except OSError as exc:
+    status, body = 0, repr(exc).encode()
+print(json.dumps({"status": status, "body": body.decode("utf-8", "replace")}))
+"""
+# El MCP aparte de alm.4: su `/data` es un volumen anónimo nuevo (el VOLUME de la imagen, del usuario del MCP) y su
+# disco local, una carpeta dentro; se prepara como mcp-local-init (carpetas y marcador)
+CAPACITY_LOCAL_DIR = "local"  # relativo a BAAS_DATA_DIR
+_CAPACITY_ENTRY = (
+    'l="$BAAS_LOCAL_DIR"; mkdir -p "$l/cache" "$l/index" "$l/uploads" "$l/tmp" "$BAAS_DATA_DIR/orgs" && '
+    'touch "$l/.baas-mcp-local" && exec baas-mcp serve'
+)
+# Quitar o sustituir la copia de la clave del MCP en su volumen (nunca la del host): con un contenedor efímero de la
+# imagen de keys-init, como root y sin red; la clave nueva llega por el entorno, no por la línea de órdenes
+_KEY_REMOVE = 'rm -f "$1"'
+_KEY_REPLACE = (
+    'set -e; rm -f "$1"; (umask 0377 && printf "%s\\n" "$BAAS_E2E_KEY" > "$1"); chown "$2" "$1"; chmod 0400 "$1"'
+)
+
+
 def _ere_literal(text: str) -> str:
     return "".join(f"\\{c}" if c in _ERE_SPECIAL else c for c in text)
 
@@ -831,6 +905,9 @@ class ContainerInspector:
         self.rewrite_timeout = 30.0  # lo más que se espera a una reescritura
         self.caddy_url = CADDY_URL  # grupo «limite»: Caddy visto desde el contenedor `fake-upstream`
         self.request_timeout = 20.0  # cada petición de ese grupo
+        # grupo «almacen»: el volumen y la imagen de keys-init y el dueño de la clave (`mcp_key_check`), y el MCP aparte
+        self._keys: tuple[str, str, str] | None = None
+        self._capacity_name: str | None = None
 
     def container(self, service: str) -> str | None:
         out = self._run(["ps", "-aq", "--filter", f"label=com.docker.compose.project={self.project}",
@@ -852,6 +929,16 @@ class ContainerInspector:
                 f"{self.engine} {' '.join(argv[:3])} salió con {done.returncode}: {done.stderr.strip()[:200]}"
             )
         return done.stdout + done.stderr if merge else done.stdout
+
+    def _complete(
+        self, argv: Sequence[str], *, timeout: float = 60, env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        """Como `_run`, pero devuelve el código, la salida y los errores (no falla si el código no es 0)."""
+        try:
+            return subprocess.run([self.engine, *argv], capture_output=True, text=True, timeout=timeout, check=False,
+                                  errors="replace", env=env)  # fmt: skip
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise StepError(f"{self.engine} {' '.join(argv[:3])}: {type(exc).__name__}") from None
 
     def _exec(
         self, service: str, *argv: str, check_rc: bool = True, stdin: str | None = None, timeout: float = 60
@@ -1303,6 +1390,233 @@ class ContainerInspector:
             raise StepError(f"no hay contenedor «{svc}» en el proyecto «{self.project}» ({self.engine})")
         return self._health(cid, svc)
 
+    # --- Fase 2, #67 y #69: almacén S3 y clave maestra del MCP (grupo «almacen», `dev/e2e_almacen.py`) ----------
+    def _cid(self, service: str) -> str:
+        cid = self.container(service)
+        if cid is None:
+            raise StepError(f"no hay contenedor «{service}» en el proyecto «{self.project}» ({self.engine})")
+        return cid
+
+    def _inspect(self, ref: str) -> dict[str, Any]:
+        out = self._run(["inspect", ref])
+        try:
+            data = json.loads(out)
+            item = data[0] if isinstance(data, list) else data
+        except (ValueError, IndexError):
+            raise StepError(f"{self.engine} inspect {ref}: salida no válida") from None
+        if not isinstance(item, dict):
+            raise StepError(f"{self.engine} inspect {ref}: salida no válida")
+        return item
+
+    @staticmethod
+    def _env_of(info: dict[str, Any]) -> dict[str, str]:
+        """Las variables BAAS_* y AWS_* de un contenedor (las de la configuración del MCP)."""
+        out = {}
+        for item in (info.get("Config") or {}).get("Env") or []:
+            name, sep, value = str(item).partition("=")
+            if sep and name.startswith(("BAAS_", "AWS_")):
+                out[name] = value
+        return out
+
+    @staticmethod
+    def _volume_at(info: dict[str, Any], destination: str) -> str | None:
+        return next((str(m["Name"]) for m in info.get("Mounts") or []
+                     if m.get("Destination") == destination and m.get("Name")), None)  # fmt: skip
+
+    def _owner(self) -> str:
+        """`uid:gid` del proceso del MCP (el dueño que exige para su clave)."""
+        owner = f"{self._exec(MCP_SERVICE, 'id', '-u').strip()}:{self._exec(MCP_SERVICE, 'id', '-g').strip()}"
+        if not _OWNER.fullmatch(owner):
+            raise StepError(f"no se pudo leer el usuario del MCP: {owner!r}")
+        return owner
+
+    def mcp_env(self) -> dict[str, str]:
+        return self._env_of(self._inspect(self._cid(MCP_SERVICE)))
+
+    def mcp_seed_volume(self, slug: str, source: str) -> None:
+        """Siembra `orgs/<slug>` en el Volume del MCP con una organización de `dev-data` (copia sin atributos
+        extendidos, como `cp -R`); falla si ya existe."""
+        s = self._slug(slug)
+        if source not in SEED_SOURCES:
+            raise StepError(f"origen no permitido: {source!r} (solo {', '.join(SEED_SOURCES)})")
+        script = (
+            'set -e; d="$1/orgs/$2"; if [ -e "$d" ]; then echo "ya existe" >&2; exit 3; fi; '
+            'mkdir "$d"; cp -R "$3/orgs/$4/." "$d/"'
+        )
+        self._exec(MCP_SERVICE, "sh", "-c", script, "sh", self.mcp_data_dir, s, DEV_DATA_DIR, source)
+
+    def mcp_volume_remove(self, slug: str) -> None:
+        """Borra `orgs/<slug>` del Volume (la siembra de una organización que no llegó a crearse en la webapp)."""
+        self._exec(MCP_SERVICE, "rm", "-rf", "--", f"{self.mcp_data_dir}/orgs/{self._slug(slug)}")
+
+    def mcp_volume_sha256(self, slug: str) -> dict[str, str]:
+        """El `sha256` de cada fichero regular de `orgs/<slug>/` (ruta relativa), también `.versions/`."""
+        out = self._exec(MCP_SERVICE, "sh", "-c", 'cd "$1" && find . -type f -exec sha256sum {} +', "sh",
+                         f"{self.mcp_data_dir}/orgs/{self._slug(slug)}")  # fmt: skip
+        files = {}
+        for line in out.splitlines():
+            digest, _, path = line.partition("  ")
+            if len(digest) == 64 and path.startswith("./"):
+                files[path[2:]] = digest
+        return files
+
+    def mcp_local_index(self, tenant: str) -> list[tuple[str, int]]:
+        """Los ficheros del índice SQLite local de un tenant (`<BAAS_LOCAL_DIR>/index/<t>.sqlite*`): nombre y tamaño."""
+        if not _TENANT.fullmatch(tenant):
+            raise StepError(f"tenant no válido: {tenant!r}")
+        local = self.mcp_env().get("BAAS_LOCAL_DIR") or "/local"
+        if not _LOCAL_DIR.fullmatch(local):
+            raise StepError(f"BAAS_LOCAL_DIR no válido: {local!r}")
+        out = self._exec(MCP_SERVICE, "find", f"{local}/index", "-maxdepth", "1", "-type", "f",
+                         "-name", f"{tenant}.sqlite*", "-printf", "%f\t%s\n")  # fmt: skip
+        files = []
+        for line in out.splitlines():
+            name, _, size = line.partition("\t")
+            if name.startswith(f"{tenant}.sqlite") and size.isdigit():
+                files.append((name, int(size)))
+        return files
+
+    def mcp_migrated_dirs(self) -> list[str]:
+        out = self._exec(MCP_SERVICE, "ls", "-1A", f"{self.mcp_data_dir}/orgs/.migrated", check_rc=False)
+        return self._lines(out)
+
+    def mcp_migrate(self, option: str, slug: str) -> tuple[int, str, str]:
+        """`baas-mcp migrate <option> <slug>` en el contenedor del MCP (otro proceso junto al servidor en marcha)."""
+        if option not in MIGRATE_OPTIONS:
+            raise StepError(f"opción no permitida: {option!r}")
+        done = self._complete(["exec", self._cid(MCP_SERVICE), "baas-mcp", "migrate", option, self._slug(slug)],
+                              timeout=MIGRATE_TIMEOUT)  # fmt: skip
+        return done.returncode, done.stdout, done.stderr
+
+    def mcp_healthz(self) -> tuple[int, str]:
+        """`GET /healthz` del MCP desde su contenedor: el estado (0 si no escucha o el contenedor no corre) y el
+        cuerpo."""
+        cid = self.container(MCP_SERVICE)
+        if cid is None:
+            return 0, "sin contenedor"
+        done = self._complete(["exec", cid, "python3", "-c", _HEALTHZ_SCRIPT], timeout=30)
+        if done.returncode != 0:
+            return 0, (done.stderr or done.stdout).strip()[:200]
+        try:
+            data = json.loads(done.stdout)
+            return int(data["status"]), str(data["body"])
+        except (ValueError, KeyError, TypeError):
+            return 0, done.stdout.strip()[:200]
+
+    def mcp_key_check(self) -> None:
+        """Antes de tocar la clave: keys-init existe, monta la clave del host y el volumen que monta el MCP (así se
+        podrá restaurar), y el MCP la tiene. Anota el volumen, la imagen de keys-init y el dueño de la clave."""
+        info = self._inspect(self._cid(KEYS_INIT))
+        volume = self._volume_at(info, KEYS_INIT_DIR)
+        source = any(m.get("Destination") == f"/src/{MCP_KEY_FILE}" for m in info.get("Mounts") or [])
+        if not volume or not source:
+            raise StepError(
+                f"keys-init no monta la clave del host o su volumen ({KEYS_INIT_DIR}): no se podría restaurar"
+            )
+        if self._volume_at(self._inspect(self._cid(MCP_SERVICE)), MCP_KEY_DIR) != volume:
+            raise StepError(f"el MCP no monta en {MCP_KEY_DIR} el volumen que prepara keys-init ({volume})")
+        if not self.mcp_key_present():
+            raise StepError("el MCP no tiene la clave maestra antes de empezar")
+        self._keys = (volume, str(info.get("Image") or ""), self._owner())
+
+    def mcp_key_present(self) -> bool:
+        out = self._exec(MCP_SERVICE, "sh", "-c", 'if [ -s "$1" ]; then echo si; else echo no; fi', "sh",
+                         f"{MCP_KEY_DIR}/{MCP_KEY_FILE}")  # fmt: skip
+        return out.strip() == "si"
+
+    def mcp_key_set(self, value: str | None) -> None:
+        """Quita (`None`) o sustituye por `value` (32 bytes en base64) la copia de la clave del MCP en su volumen. La
+        del host (`BAAS_DEV_KEYS_DIR`) no se toca: `mcp_key_restore` la vuelve a copiar."""
+        if self._keys is None:
+            raise StepError("mcp_key_check no se ha ejecutado: no se toca la clave sin saber restaurarla")
+        volume, image, owner = self._keys
+        if value is not None and not _MASTER_KEY_B64.fullmatch(value):
+            raise StepError("la clave de prueba no son 32 bytes en base64")
+        argv = ["run", "--rm", "--user", "0", "--network", "none", "-v", f"{volume}:{KEYS_INIT_DIR}"]
+        env = None
+        if value is not None:
+            argv += ["-e", "BAAS_E2E_KEY"]
+            env = {**os.environ, "BAAS_E2E_KEY": value}
+        argv += ["--entrypoint", "sh", image, "-c", _KEY_REMOVE if value is None else _KEY_REPLACE, "sh",
+                 f"{KEYS_INIT_DIR}/{MCP_KEY_FILE}", owner]  # fmt: skip
+        done = self._complete(argv, timeout=SERVICE_TIMEOUT, env=env)
+        if done.returncode != 0:
+            raise StepError(f"no se pudo cambiar la clave del volumen {volume}: {done.stderr.strip()[:200]}")
+
+    def mcp_key_restore(self) -> None:
+        """keys-init otra vez: copia las claves de desarrollo del host a sus volúmenes, con el dueño y el modo."""
+        cid = self._cid(KEYS_INIT)
+        self._run(["start", cid], timeout=SERVICE_TIMEOUT)
+        code = (self._run(["wait", cid], timeout=SERVICE_TIMEOUT).strip().splitlines() or ["?"])[-1].strip()
+        if code != "0":
+            raise StepError(f"keys-init salió con {code}")
+
+    def capacity_mcp_start(self, nonce: str, capacity: int, timeout: float) -> str:
+        """Arranca un MCP aparte (otro contenedor con la imagen, la red, el entorno y el volumen de la clave del de la
+        pila, sin etiquetas de compose) con `BAAS_LOCAL_CAPACITY_BYTES=capacity`, su propio `/data` (un volumen anónimo
+        que se borra con él) y el disco local dentro; publica su puerto en 127.0.0.1 (uno libre) y espera a
+        `/healthz`. Devuelve su URL."""
+        if not _NONCE.fullmatch(nonce) or not 1 << 20 <= capacity <= 1 << 30 or not _PROJECT.fullmatch(self.project):
+            raise StepError("argumentos no válidos para el MCP aparte")
+        info = self._inspect(self._cid(MCP_SERVICE))
+        image, keys = str(info.get("Image") or ""), self._volume_at(info, MCP_KEY_DIR)
+        networks = list(((info.get("NetworkSettings") or {}).get("Networks") or {}).keys())
+        if not image or not keys or not networks:
+            raise StepError("no se pudo leer la imagen, la red o el volumen de la clave del MCP de la pila")
+        env = self._env_of(info)
+        env.pop("BAAS_SEED_DIR", None)  # sin dev-data montado; las organizaciones ya están en S3
+        env |= {"BAAS_LOCAL_DIR": f"{self.mcp_data_dir}/{CAPACITY_LOCAL_DIR}", "BAAS_DATA_DIR": self.mcp_data_dir,
+                "BAAS_LOCAL_CAPACITY_BYTES": str(capacity), "BAAS_REINDEX_ON_START": "0",
+                "BAAS_STORAGE_SNAPSHOT_FIRST_DELAY_SECONDS": "86400"}  # fmt: skip
+        name = f"{self.project}-almacen-mcp-{nonce}"
+        self._complete(["rm", "-f", "-v", name])
+        self._capacity_name = name
+        try:
+            with tempfile.TemporaryDirectory(prefix="baas-e2e-mcp-") as tmp:
+                env_file = Path(tmp) / "mcp.env"
+                env_file.touch(mode=0o600)
+                env_file.write_text("".join(f"{k}={v}\n" for k, v in env.items()))
+                self._run(["run", "-d", "--name", name, "--network", networks[0], "--env-file", str(env_file),
+                           "-v", self.mcp_data_dir, "-v", f"{keys}:{MCP_KEY_DIR}:ro",
+                           "-p", f"127.0.0.1::{MCP_PORT}", "--no-healthcheck",
+                           "--entrypoint", "sh", image, "-c", _CAPACITY_ENTRY], timeout=SERVICE_TIMEOUT)  # fmt: skip
+            lines = self._run(["port", name, f"{MCP_PORT}/tcp"]).strip().splitlines()
+            port = lines[0].rsplit(":", 1)[-1] if lines else ""
+            if not port.isdigit():
+                raise StepError(f"el MCP aparte no publica su puerto: {port!r}")
+            url = f"http://127.0.0.1:{port}"
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            deadline, last = time.monotonic() + timeout, ""
+            while time.monotonic() < deadline:
+                try:
+                    with opener.open(f"{url}/healthz", timeout=5) as res:
+                        if res.status == 200:
+                            return url
+                        last = f"HTTP {res.status}"
+                except urllib.error.HTTPError as exc:
+                    last = f"HTTP {exc.code}"
+                except OSError as exc:
+                    last = type(exc).__name__
+                time.sleep(1)
+            logs = self._complete(["logs", "--tail", "20", name]).stdout
+            raise StepError(f"el MCP aparte no responde /healthz en {timeout:g} s ({last}):\n{logs[-1500:]}")
+        except BaseException:
+            self._complete(["rm", "-f", "-v", name])  # no dejar el contenedor vivo si el arranque falla
+            self._capacity_name = None
+            raise
+
+    def capacity_mcp_uploads(self) -> list[str]:
+        """Los ficheros de `uploads/` del disco local del MCP aparte (las cargas que dejó)."""
+        if self._capacity_name is None:
+            raise StepError("no hay MCP aparte")
+        uploads = f"{self.mcp_data_dir}/{CAPACITY_LOCAL_DIR}/uploads"
+        return self._lines(self._run(["exec", self._capacity_name, "find", uploads, "-type", "f"]))
+
+    def capacity_mcp_stop(self) -> None:
+        if self._capacity_name is not None:
+            self._complete(["rm", "-f", "-v", self._capacity_name], timeout=SERVICE_TIMEOUT)
+            self._capacity_name = None
+
 
 class MissingInspector:
     """No se encontró el motor de contenedores: cada consulta falla diciendo cómo seguir."""
@@ -1320,6 +1634,9 @@ class MissingInspector:
     redis_as = redis_admin = _fail
     caddy_requests = _fail
     ephemeral_scan = ephemeral_delete = ner_control = ner_health = service_health = _fail
+    mcp_env = mcp_seed_volume = mcp_volume_remove = mcp_volume_sha256 = mcp_migrated_dirs = mcp_migrate = _fail
+    mcp_healthz = mcp_key_check = mcp_key_present = mcp_key_set = mcp_key_restore = _fail
+    capacity_mcp_start = capacity_mcp_uploads = capacity_mcp_stop = mcp_local_index = _fail
 
 
 def build_inspector(args: argparse.Namespace) -> Inspector | None:
@@ -1373,7 +1690,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help=f"APIs que se prueban, separadas por comas: {', '.join(APIS)} (todas)")  # fmt: skip
     p.add_argument("--inspect", choices=("auto", "podman", "docker", "none"), default="auto",
                    help="Motor para mirar los contenedores («none» omite 9.1b, 9.8, el grupo 10, 12.4-12.5, "
-                        "12.7-12.9, 13.x, 14.x, 15.4 y 15.5)")  # fmt: skip
+                        "12.7-12.9, 13.x, 14.x, 15.4, 15.5 y alm.3-alm.5)")  # fmt: skip
     p.add_argument("--compose-project", default=os.environ.get("COMPOSE_PROJECT_NAME") or "baas-dev",
                    help="Proyecto de compose de la pila (por defecto, $COMPOSE_PROJECT_NAME o baas-dev)")  # fmt: skip
     p.add_argument("--mcp-data-dir", default="/data", help="BAAS_DATA_DIR del contenedor del MCP")
@@ -1407,6 +1724,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--internal-token", default=e2e_catalogo.INTERNAL_TOKEN,
                    help="Grupo catalogo (17.6): BAAS_INTERNAL_TOKEN de la pila (el de desarrollo); se envía a "
                         "/internal/* por Caddy para comprobar que lo bloquea Caddy y no el token")  # fmt: skip
+    s3_port = os.environ.get("BAAS_DEV_S3_PORT") or "58333"
+    p.add_argument("--s3-url", default=os.environ.get("BAAS_E2E_S3_URL") or f"http://127.0.0.1:{s3_port}",
+                   help="Grupo almacen: S3 local (SeaweedFS) publicado en el host ($BAAS_DEV_S3_PORT)")  # fmt: skip
+    p.add_argument("--s3-bucket", default="baas-dev-mcp", help="Grupo almacen: bucket del MCP")
+    p.add_argument("--s3-region", default="us-east-1", help="Grupo almacen: región de la firma SigV4")
+    p.add_argument("--s3-access-key", default=e2e_almacen.DEV_S3_KEY,
+                   help="Grupo almacen: usuario de administración del S3 local (el de desarrollo)")  # fmt: skip
+    p.add_argument("--s3-secret-key", default=e2e_almacen.DEV_S3_SECRET,
+                   help="Grupo almacen: su clave (la de desarrollo, env/dev/seaweedfs-s3.json de deploy)")  # fmt: skip
     p.add_argument("--json", type=Path, help="Escribe aquí el informe en JSON")
     ns = p.parse_args(argv)
     if ns.auth_fail_burst < 1 or not ns.auth_fail_per_minute > 0:
@@ -1415,6 +1741,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         )
     ns.app_url, ns.fake_url = ns.app_url.rstrip("/"), ns.fake_url.rstrip("/")
     ns.proxy_url = ns.proxy_url.rstrip("/") if ns.proxy_url else None
+    ns.s3_url = ns.s3_url.rstrip("/")
     return ns
 
 
@@ -1469,6 +1796,8 @@ class E2EH4:
         self.org_conversations: list[
             str
         ] = []  # las conversaciones de esa organización según el vault (antes de eliminarla)
+        self.org_place: e2e_almacen.Placement | None = None  # dónde la guarda el MCP (9.1; para 9.8)
+        self._s3: e2e_almacen.S3 | None = None
         prefix = f"huerf-{self.nonce}"  # grupo «huérfanos» (11)
         self.orph_slugs = {key: f"{prefix}-{key}" for key in ORPHAN_ORGS}
         self.orph = {label: Person(label, f"{prefix}-{label}@{ORPHAN_DOMAIN}", f"Huerfano {label.upper()} {self.nonce}")
@@ -1484,6 +1813,35 @@ class E2EH4:
 
     def key_of(self, email: str) -> str:
         return self.keys[email]
+
+    # --- dónde guarda el MCP una organización (Fase 2: en el Volume o en S3) ------------------------------------
+    def real_inspector(self) -> Inspector | None:
+        """El inspector si de verdad mira los contenedores (no `MissingInspector`, que falla en cada consulta)."""
+        return None if self.inspector is None or isinstance(self.inspector, MissingInspector) else self.inspector
+
+    def s3(self) -> e2e_almacen.S3:
+        if self._s3 is None:
+            a = self.args
+            self._s3 = e2e_almacen.S3(a.s3_url, a.s3_bucket, a.s3_region, a.s3_access_key, a.s3_secret_key, a.timeout)
+        return self._s3
+
+    def tenants_if_bucket(self) -> set[str] | None:
+        """Los tenants con foto que hay ahora si el MCP tiene bucket (`None` si no): antes de crear una organización,
+        para saber después cuál es el suyo."""
+        insp = self.real_inspector()
+        if insp is None or not insp.mcp_env().get("BAAS_S3_BUCKET"):
+            return None
+        return self.s3().tenants()
+
+    def placement(self, slug: str, before: set[str] | None) -> e2e_almacen.Placement:
+        """Dónde guarda el MCP `slug` (ya usada): Volume u, si tiene bucket, el tenant nuevo desde `before`."""
+        insp = self.real_inspector()
+        if insp is None:
+            if self.inspector is not None:
+                self.inspector.mcp_org_dirs()  # MissingInspector: el StepError con «Usa --inspect…»
+            raise StepError("dónde guarda el MCP la organización necesita el inspector: usa --inspect podman|docker")
+        after = self.s3().tenants() if before is not None else set()
+        return e2e_almacen.locate(slug, insp.mcp_org_dirs(), before, after)
 
     def send(self, binding: dict[str, Any], email: str, api: str, payload: dict[str, Any]) -> tuple[bytes, Http]:
         headers = {"X-Baas-Api-Key": self.key_of(email)}
@@ -2110,6 +2468,8 @@ class E2EH4:
 
     def create_org(self) -> str:
         a, slug = self.args, self.slug
+        # Con el MCP en S3 (Fase 2), su tenant es el único nuevo con foto: se anotan los de antes de crearla
+        tenants = self.tenants_if_bucket()
         res = self.admin_post("/api/v1/orgs", {"slug": slug, "name": f"E2E eliminar {self.nonce}"})
         check(res.status == 201, f"POST /api/v1/orgs → HTTP {res.status}: {h3.snippet(res.body, 200)}")
         res = self.admin_post(
@@ -2136,9 +2496,17 @@ class E2EH4:
         except Exception as exc:
             raise StepError(f"baas_write_document en «{slug}»: {type(exc).__name__}: {exc}") from None
         check(written.get("path") == doc, f"baas_write_document no devolvió la ruta: {written}")
+        where = ""
+        if self.real_inspector() is not None:
+            self.org_place = self.placement(slug, tenants)
+            where = (
+                " (en el Volume)"
+                if self.org_place.backend == "volume"
+                else f" (en S3, tenant {self.org_place.tenant[:8]}…)"
+            )
         return (
             f"organización «{slug}» con AI-IP, {a.orgadmin_email} como ORG_ADMIN, "
-            "un turno con valores y un documento en el MCP"
+            f"un turno con valores y un documento en el MCP{where}"
         )
 
     def vault_before(self) -> str:
@@ -2228,6 +2596,9 @@ class E2EH4:
 
     def delete_org(self) -> str:
         slug = self.slug
+        place = self.org_place
+        if place is not None and place.backend == "s3":
+            place.logs = e2e_almacen.tenant_logs(self.s3(), place.tenant)  # 9.8: la baja añade una entrada
         res = self.admin_post(f"/api/v1/orgs/{slug}/delete", self.delete_body(reason=REASON, confirm_slug=slug))
         check(res.status == 200, f"POST …/delete → HTTP {res.status}: {h3.snippet(res.body, 200)}")
         propagated = (res.json() or {}).get("propagated")
@@ -2323,7 +2694,15 @@ class E2EH4:
         services = insp.redis_services()
         redis = " y ".join(f"«{s}»" for s in services)
         note = "" if EPHEMERAL in services else f" (la pila no tiene {EPHEMERAL}: solo se miró «{PERSISTENT}»)"
-        return f"vault vacío, sin claves en Redis ({redis}) y el directorio del MCP en cuarentena (.quarantine/){note}"
+        place = self.org_place
+        if place is not None and place.backend == "s3":
+            mcp = (
+                f"la baja anotada en el diario del tenant {place.tenant[:8]}… en S3 (más de {place.logs} entrada(s)) "
+                f"y sin orgs/{self.slug} en el Volume"
+            )
+        else:
+            mcp = "el directorio del MCP en cuarentena (.quarantine/)"
+        return f"vault vacío, sin claves en Redis ({redis}) y {mcp}{note}"
 
     def inside_problems(self, insp: Inspector, slug: str) -> list[str]:
         problems = []
@@ -2338,11 +2717,25 @@ class E2EH4:
         return problems + self.quarantine_problems(insp, slug)
 
     def quarantine_problems(self, insp: Inspector, slug: str) -> list[str]:
+        """La baja en el MCP: sin `orgs/<slug>` y, según dónde la guardaba (9.1), su directorio en `.quarantine/`
+        (Volume) o una entrada más en el diario de su tenant (S3: la baja es un evento `quarantine` del diario,
+        contrato de la Fase 2, §4; el Volume no interviene)."""
+        place = self.org_place
+        if place is None:
+            return ["no se anotó dónde guardaba el MCP la organización (¿falló 9.1?)"]
         problems = []
         if slug in insp.mcp_org_dirs():
             problems.append(f"el directorio del MCP «orgs/{slug}» sigue en su sitio")
-        if not [name for name in insp.mcp_quarantine() if name.startswith(f"{slug}-")]:
-            problems.append(f"no hay ninguna entrada «{slug}-<fecha>» en .quarantine/ del MCP")
+        if place.backend == "volume":
+            if not [name for name in insp.mcp_quarantine() if name.startswith(f"{slug}-")]:
+                problems.append(f"no hay ninguna entrada «{slug}-<fecha>» en .quarantine/ del MCP")
+        else:
+            logs = e2e_almacen.tenant_logs(self.s3(), place.tenant)
+            if logs <= place.logs:
+                problems.append(
+                    f"el diario del tenant {place.tenant[:8]}… sigue con {logs} entrada(s) tras la baja: "
+                    "el MCP no la anotó en S3"
+                )
         return problems
 
     # --- 10: los originales no llegan al disco de Redis (H4-02, la prueba canario) ---------------------------------
@@ -3357,6 +3750,8 @@ class E2EH4:
         logins += ner.logins() if ner else []
         catalogo = e2e_catalogo.CatalogoGroup(self) if "catalogo" in groups else None
         logins += catalogo.logins() if catalogo else []
+        almacen = e2e_almacen.AlmacenGroup(self) if "almacen" in groups else None
+        logins += almacen.logins() if almacen else []
         step(s3, lambda: self.login(*logins), needs=[s0])
         cases = [(api, stream) for api in APIS for stream in (False, True)]
         if groups & {"observacion", "interruptor", "originales"}:
@@ -3486,12 +3881,14 @@ class E2EH4:
                  self.limit_other_ip, needs=[s2b])  # fmt: skip
         if ner is not None:
             ner.register(runner, [s0, s1, s3])
+        if almacen is not None:
+            almacen.register(runner, [s0, s3])
 
 
 def main(argv: list[str] | None = None, inspector: Inspector | None = None) -> int:
     args = parse_args(argv)
     runner = Runner()
-    wants_containers = bool({"eliminar", "originales", "uso", "acl", "limite", "ner"} & set(args.only))
+    wants_containers = bool({"eliminar", "originales", "uso", "acl", "limite", "ner", "almacen"} & set(args.only))
     inspector = inspector if inspector is not None else build_inspector(args) if wants_containers else None
     e2e = E2EH4(args, inspector)
     print(f"Prueba de punta a punta H4 · webapp {args.app_url} · proveedor falso {args.fake_url}"
@@ -3506,6 +3903,11 @@ def main(argv: list[str] | None = None, inspector: Inspector | None = None) -> i
         print(f"NOTA: el grupo «limite» envía desde el contenedor {LIMIT_SOURCE} (--inspect podman|docker): se omite")
     if "ner" in args.only and inspector is None:
         print("NOTA: sin --inspect, el grupo «ner» omite 15.4 y 15.5 (vacían la caché de la efímera y paran el NER)")
+    if "almacen" in args.only and inspector is None:
+        print(
+            "NOTA: sin --inspect, el grupo «almacen» omite alm.3, alm.4 y alm.5 (migran, arrancan un MCP aparte y "
+            "quitan la clave del MCP)"
+        )
     e2e.run(runner)
     report = {**runner.report(), "app_url": args.app_url, "fake_url": args.fake_url, "nonce": e2e.nonce,
               "only": args.only, "apis": args.apis,
